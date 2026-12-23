@@ -1,0 +1,15 @@
+/// `frontmatter`: the flat, read-only leading frontmatter reader from Muninn.
+///
+/// Understands the practical flat YAML shape: `key: value`, quoted values, `- item` lists,
+/// `[a, b]` flow lists, comments, CRLF and a leading UTF-8 BOM. Nested maps and other indented
+/// lines are ignored; nothing is rewritten. `body_start` is the byte offset where the Markdown
+/// body begins (0 when the source has no closed frontmatter block).
+///
+/// Pure Blood (`caps: []`), no FFI and no runtime dependencies.
+Package {
+    name: "frontmatter"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

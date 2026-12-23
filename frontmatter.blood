@@ -1,0 +1,399 @@
+//! Parse a note's leading flat frontmatter block.
+//!
+//! Mirrors Muninn's Rust `frontmatter` module: the reader accepts a leading UTF-8 BOM, a `---`
+//! opening line, lines of `key: value`, `- item` lists under the previous key, `[a, b]` flow
+//! lists, single/double quoted scalars, comments and CRLF. A `---` block without at least one
+//! parseable key is ordinary body text (a thematic break), as is an unterminated block. Nested
+//! indented lines are ignored and never rewritten.
+
+namespace frontmatter
+
+/// One frontmatter value in the flat shape.
+@derive(std.Eq, std.Show)
+pub enum FrontmatterValue {
+    /// A scalar, unquoted and with its trailing comment removed.
+    Text(str)
+    /// Items of a `- item` or `[a, b]` list, in order.
+    List(Vec<str>)
+}
+
+/// The frontmatter block of a note, or an empty one when there is none.
+@derive(std.Eq, std.Show)
+pub struct Frontmatter {
+    entries: Vec<Entry>
+    body_start: u64
+}
+
+@derive(std.Eq, std.Show)
+priv struct Entry {
+    key: str
+    value: FrontmatterValue
+}
+
+@derive(std.Eq, std.Show)
+priv struct PendingEntry {
+    key: str
+    value: Option<FrontmatterValue>
+}
+
+/// Read the block at the start of `source`.
+///
+/// A source without a leading `---` line, whose block never closes, or whose block has no
+/// parseable `key: value` entry has no frontmatter (returns an empty reader with `body_start` 0).
+pub fn parse(source: str) -> Frontmatter {
+    Frontmatter.parse(source)
+}
+
+/// Parse the leading frontmatter block of `source`.
+pub fn Frontmatter.parse(source: str) -> Frontmatter {
+        let empty = Frontmatter { entries: [], body_start: 0 }
+        let start: u64 = if source.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+        if next_line(source, start) is .None { return empty }
+        let first = if next_line(source, start) is .Some(span) { span } else { (0u64, 0u64, 0u64) }
+        let first_end = first.1
+        if trim_end_ws(source[start..first_end].clone()) != "---" { return empty }
+        let at: u64 = first.2
+        let entries: Vec<PendingEntry> = []
+        let saw_key = false
+        while next_line(source, at) is .Some(span) {
+            let line_start = span.0
+            let line_end = span.1
+            let next = span.2
+            let line = source[line_start..line_end].clone()
+            at = next
+            let trimmed_end = trim_end_ws(line)
+            if trimmed_end == "---" || trimmed_end == "..." {
+                if !saw_key { return empty }
+                let out: Vec<Entry> = []
+                for pending in move entries {
+                    if pending.value is .Some(value) {
+                        out.push(Entry { key: pending.key, value })
+                    }
+                }
+                return Frontmatter { entries: out, body_start: at }
+            }
+            if trim_ws(line).len() == 0 || trim_start_ws(line).starts_with("#") { continue }
+            let trimmed = trim_start_ws(line)
+            if trimmed.starts_with("-") {
+                add_list_item(mut entries, trimmed)
+                continue
+            }
+            if line.starts_with(" ") || line.starts_with("\t") { continue }
+            if find_byte(line, 58) is .None { continue }
+            let colon = if find_byte(line, 58) is .Some(c) { c } else { continue }
+            if colon + 1 < line.len() && line.byte(colon + 1) == 58 { continue }
+            let key = trim_ws(line[0..colon].clone())
+            if key.len() == 0 || contains_ws(key) { continue }
+            saw_key = true
+            let raw = trim_ws(line[colon + 1..line.len()].clone())
+            let value: Option<FrontmatterValue> = if raw.len() > 0 { .Some(parse_value(raw)) } else { .None }
+            entries.push(PendingEntry { key: key.clone(), value })
+        }
+        empty
+    }
+
+    /// Byte offset where the note's body starts (after the closing line); 0 without frontmatter.
+pub fn Frontmatter.body_start(f: Frontmatter) -> u64 {
+        f.body_start
+    }
+
+    /// The value for `key`; a repeated key keeps its first value.
+pub fn Frontmatter.get(f: Frontmatter, key: str) -> Option<FrontmatterValue> {
+        let i: u64 = 0
+        while i < f.entries.len() {
+            if f.entries[i].key == key {
+                return .Some(f.entries[i].value.clone())
+            }
+            i += 1
+        }
+        .None
+    }
+
+    /// Every entry in file order, with its first spelling and value.
+pub fn Frontmatter.entries(f: Frontmatter) -> Vec<(str, FrontmatterValue)> {
+        let out: Vec<(str, FrontmatterValue)> = []
+        let i: u64 = 0
+        while i < f.entries.len() {
+            out.push((f.entries[i].key.clone(), f.entries[i].value.clone()))
+            i += 1
+        }
+        out
+    }
+
+    /// A scalar value for `key`; a list is not a scalar.
+pub fn Frontmatter.text(f: Frontmatter, key: str) -> Option<str> {
+        match f.get(key) {
+            .Some(FrontmatterValue.Text(value)) => .Some(value),
+            _ => .None,
+        }
+    }
+
+    /// A list value for `key`; a scalar is not a list.
+pub fn Frontmatter.list(f: Frontmatter, key: str) -> Option<Vec<str>> {
+        match f.get(key) {
+            .Some(FrontmatterValue.List(items)) => .Some(items),
+            _ => .None,
+        }
+    }
+
+    /// Number of parsed entries.
+pub fn Frontmatter.len(f: Frontmatter) -> u64 {
+        f.entries.len()
+    }
+
+    /// True when the note has no frontmatter or an empty block.
+pub fn Frontmatter.is_empty(f: Frontmatter) -> bool {
+        f.entries.len() == 0
+}
+
+/// One line without its LF and preceding CR, plus its absolute offsets:
+/// `(content_start, content_end, next_line_start)`.
+priv fn next_line(source: str, at: u64) -> Option<(u64, u64, u64)> {
+    if at >= source.len() { return .None }
+    let nl: Option<u64> = .None
+    let i: u64 = at
+    while i < source.len() {
+        if source.byte(i) == 10 {
+            nl = .Some(i)
+            break
+        }
+        i += 1
+    }
+    if nl is .Some(pos) {
+        let end = pos
+        if end > at && source.byte(end - 1) == 13 { end -= 1 }
+        .Some((at, end, pos + 1))
+    } else {
+        let end = source.len()
+        if end > at && source.byte(end - 1) == 13 { end -= 1 }
+        .Some((at, end, source.len()))
+    }
+}
+
+/// UTF-8 scalar width from its lead byte (valid UTF-8 input only).
+priv fn utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+/// Unicode White_Space property, matching Rust `char::is_whitespace` (and `.trim()`).
+priv fn cp_is_whitespace(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20
+        || cp == 0x85 || cp == 0xA0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+priv fn ws_start(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp_is_whitespace(cp) { i += d.len } else { break }
+    }
+    i
+}
+
+priv fn ws_end(s: str) -> u64 {
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if !cp_is_whitespace(cp) { last = i + d.len }
+        i += d.len
+    }
+    last
+}
+
+priv fn trim_start_ws(s: str) -> str {
+    let a = ws_start(s)
+    if a == 0 { s.clone() } else { s[a..s.len()].clone() }
+}
+
+priv fn trim_end_ws(s: str) -> str {
+    let b = ws_end(s)
+    if b == s.len() { s.clone() } else { s[0..b].clone() }
+}
+
+priv fn trim_ws(s: str) -> str {
+    let a = ws_start(s)
+    let b = ws_end(s)
+    if b < a { b = a }
+    if a == 0 && b == s.len() { s.clone() } else { s[a..b].clone() }
+}
+
+priv fn contains_ws(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp_is_whitespace(cp) { return true }
+        i += d.len
+    }
+    false
+}
+
+/// Whether the first scalar of `s` is whitespace (false for the empty string).
+priv fn starts_with_ws(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d = std.text.decode_char(s, 0)
+    let cp: u32 = d.c
+    cp_is_whitespace(cp)
+}
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Add a `- item` line to the previous key using the flat parser's rules.
+priv fn add_list_item(mut entries: Vec<PendingEntry>, item: str) {
+    if !item.starts_with("-") { return }
+    let rest = item[1..item.len()].clone()
+    if rest.len() > 0 && !starts_with_ws(rest) { return }
+    if entries.len() == 0 { return }
+    let idx = entries.len() - 1
+    let text = parse_scalar(rest)
+    if entries[idx].value is .None {
+        entries[idx].value = .Some(FrontmatterValue.List([text]))
+        return
+    }
+    match entries[idx].value {
+        .Some(FrontmatterValue.List(items)) => {
+            let next: Vec<str> = items.clone()
+            next.push(text)
+            entries[idx].value = .Some(FrontmatterValue.List(next))
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_value(raw: str) -> FrontmatterValue {
+    let cleaned = trim_ws(strip_comment(raw))
+    if cleaned.starts_with("[") && cleaned.ends_with("]") && cleaned.len() >= 2 {
+        let inner = cleaned[1..cleaned.len() - 1]
+        return .List(flow_items(inner))
+    }
+    .Text(unquote(cleaned))
+}
+
+/// Split a flow list on commas outside quotes, keeping quoted values intact.
+priv fn flow_items(inner: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let item = ""
+    let quote: u8 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        let w = utf8_len(b)
+        if escaped {
+            item.push(inner[i..i + w].clone())
+            escaped = false
+            i += w
+        } else if quote != 0 {
+            if b == 92 && quote == 34 {
+                escaped = true
+                i += 1
+            } else {
+                if b == quote { quote = 0 }
+                item.push(inner[i..i + w].clone())
+                i += w
+            }
+        } else if b == 39 || b == 34 {
+            quote = b
+            item.push(inner[i..i + w].clone())
+            i += w
+        } else if b == 44 {
+            items.push(parse_scalar(item))
+            item.clear()
+            i += 1
+        } else {
+            item.push(inner[i..i + w].clone())
+            i += w
+        }
+    }
+    items.push(parse_scalar(item))
+    let out: Vec<str> = []
+    for value in move items {
+        if value.len() > 0 { out.push(value) }
+    }
+    out
+}
+
+/// Remove a YAML comment (`#` at the start or after whitespace, outside quotes).
+priv fn strip_comment(raw: str) -> str {
+    let quote: u8 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if escaped {
+            escaped = false
+            i += utf8_len(b)
+        } else if quote == 34 {
+            if b == 92 {
+                escaped = true
+                i += 1
+            } else {
+                if b == 34 { quote = 0 }
+                i += utf8_len(b)
+            }
+        } else if quote == 39 {
+            if b == 39 { quote = 0 }
+            i += utf8_len(b)
+        } else if b == 39 || b == 34 {
+            quote = b
+            i += 1
+        } else if b == 35 {
+            if i == 0 || ws_end(raw[0..i]) < i {
+                return trim_end_ws(raw[0..i].clone())
+            }
+            i += 1
+        } else {
+            i += utf8_len(b)
+        }
+    }
+    trim_end_ws(raw)
+}
+
+priv fn unquote(raw: str) -> str {
+    let r = trim_ws(raw)
+    if r.len() == 0 { return "" }
+    let first = r.byte(0)
+    if r.len() < 2 || r.byte(r.len() - 1) != first || (first != 34 && first != 39) {
+        return r
+    }
+    let inner = r[1..r.len() - 1].clone()
+    if first == 39 {
+        return inner.replace("''", "'")
+    }
+    let out = ""
+    let escaped = false
+    let i: u64 = 0
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            let w = utf8_len(b)
+            out.push(inner[i..i + w].clone())
+            escaped = false
+            i += w
+        } else if b == 92 {
+            escaped = true
+            i += 1
+        } else {
+            let w = utf8_len(b)
+            out.push(inner[i..i + w].clone())
+            i += w
+        }
+    }
+    out
+}
+
+priv fn parse_scalar(raw: str) -> str {
+    unquote(strip_comment(trim_ws(raw)))
+}

@@ -1,0 +1,170 @@
+//! Behavior and edge-case tests for the flat frontmatter reader.
+
+namespace frontmatter
+
+priv fn expect_text(f: Frontmatter, key: str, want: str) -> bool {
+    if f.text(key) is .Some(text) { text == want } else { false }
+}
+
+priv fn expect_list(f: Frontmatter, key: str, want: Vec<str>) -> bool {
+    if f.list(key) is .Some(items) {
+        if items.len() != want.len() { return false }
+        let i: u64 = 0
+        while i < items.len() {
+            if items[i] != want[i] { return false }
+            i += 1
+        }
+        true
+    } else {
+        false
+    }
+}
+
+test "scalar quoted list and absent key" {
+    let source = "---\ntitle: Board\nkanban-plugin: \"board\"\ntags: [alpha, \"beta gamma\"]\nlist:\n  - one\n  - 'two'\n---\nbody\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "title", "Board")
+    assert expect_text(front, "kanban-plugin", "board")
+    assert expect_list(front, "tags", ["alpha", "beta gamma"])
+    assert expect_list(front, "list", ["one", "two"])
+    assert front.get("absent") is .None
+    assert front.text("tags") is .None
+    assert front.list("title") is .None
+    assert front.body_start() > 0
+    assert source[front.body_start()..source.len()] == "body\n"
+    assert !front.is_empty()
+    assert front.len() == 4
+}
+
+test "comments blank lines CRLF and BOM" {
+    let source = "\u{feff}---\r\n# a comment\r\n\r\ntags: one, two # trailing\r\nother: \"x # y\"\r\n---\r\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "tags", "one, two")
+    assert expect_text(front, "other", "x # y")
+    assert front.body_start() == source.len()
+    assert source[front.body_start()..].len() == 0
+    assert front.get("# a comment") is .None
+    assert front.len() == 2
+}
+
+test "list items belong to previous key with or without indent" {
+    let flat = "---\ntags:\n- work\n- home/garden\n---\n"
+    let front = Frontmatter.parse(flat)
+    assert expect_list(front, "tags", ["work", "home/garden"])
+    let indented = "---\ntags:\n  - work\n  - home/garden\n---\n"
+    let front2 = Frontmatter.parse(indented)
+    assert expect_list(front2, "tags", ["work", "home/garden"])
+}
+
+test "leading thematic break without key is not frontmatter" {
+    let source = "---\nfirst #one\n---\nsecond #two\n"
+    let front = Frontmatter.parse(source)
+    assert front.is_empty()
+    assert front.body_start() == 0
+    assert front.len() == 0
+}
+
+test "nested maps are ignored and never rewritten" {
+    let source = "---\nouter:\n  inner: value\n  - kept\ntags: work\n---\n"
+    let front = Frontmatter.parse(source)
+    assert front.text("outer") is .None
+    assert expect_list(front, "outer", ["kept"])
+    assert expect_text(front, "tags", "work")
+}
+
+test "double colon line is an inline field not frontmatter" {
+    let source = "---\n[foo:: real]\nfoo:: break\n---\nbody\n"
+    let front = Frontmatter.parse(source)
+    assert front.is_empty()
+    assert front.body_start() == 0
+    assert expect_text(Frontmatter.parse("---\nfoo: a::b\n---\n"), "foo", "a::b")
+}
+
+test "no frontmatter or unterminated is body" {
+    assert Frontmatter.parse("just a body\n").is_empty()
+    assert Frontmatter.parse("# Heading\n").body_start() == 0
+    let open = "---\ntitle: x\nno close\n"
+    assert Frontmatter.parse(open).is_empty()
+    assert Frontmatter.parse(open).body_start() == 0
+}
+
+test "closing dots, trailing spaces and empty blocks" {
+    let dots = "---\ntitle: x\n...\nbody"
+    let front = Frontmatter.parse(dots)
+    assert expect_text(front, "title", "x")
+    assert dots[front.body_start()..dots.len()] == "body"
+    let spaced = "---  \ntitle: x\n---  \nbody"
+    let front2 = Frontmatter.parse(spaced)
+    assert expect_text(front2, "title", "x")
+    assert spaced[front2.body_start()..spaced.len()] == "body"
+    // A key with no value makes the block frontmatter, but the empty entry is dropped.
+    let empty_value = "---\nkey:\n---\nbody\n"
+    let front3 = Frontmatter.parse(empty_value)
+    assert front3.is_empty()
+    assert front3.len() == 0
+    assert front3.body_start() > 0
+    assert empty_value[front3.body_start()..empty_value.len()] == "body\n"
+    // A BOM before a valid block is skipped and still counts toward body_start.
+    let bom = "\u{feff}---\ntitle: bom\n---\nbody"
+    let front4 = Frontmatter.parse(bom)
+    assert expect_text(front4, "title", "bom")
+    assert bom[front4.body_start()..bom.len()] == "body"
+}
+
+test "duplicate keys keep the first get value and entries preserve both" {
+    let source = "---\nkey: first\nkey: second\nother: x\n---\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "key", "first")
+    assert front.len() == 3
+    let entries = front.entries()
+    assert entries.len() == 3
+    assert entries[0].0 == "key" && entries[1].0 == "key" && entries[2].0 == "other"
+    assert match entries[0].1 { FrontmatterValue.Text(t) => t == "first", _ => false }
+    assert match entries[1].1 { FrontmatterValue.Text(t) => t == "second", _ => false }
+}
+
+test "list and scalar interplay and malformed list items" {
+    let source = "---\nscalar: text\n  - ignored\ntags:\n  - one\n-missing-space\n- keep\n-\n- \" two \"\nempty: []\n---\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "scalar", "text")
+    assert expect_list(front, "tags", ["one", "keep", "", " two "])
+    assert expect_list(front, "empty", [])
+    assert front.text("empty") is .None
+    assert front.text("missing-space") is .None
+    let no_key = "---\n- orphan\nkey: v\n---\n"
+    let front2 = Frontmatter.parse(no_key)
+    assert expect_text(front2, "key", "v")
+    assert front2.len() == 1
+}
+
+test "quoted escapes, comments and unicode whitespace" {
+    let source = "---\nsingle: 'it''s'\ndouble: \"a\\\"b\"\ncomment: value#kept # dropped\nquoted_comment: 'x # y'\nspace_key :  trimmed  \n---\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "single", "it's")
+    assert expect_text(front, "double", "a\"b")
+    assert expect_text(front, "comment", "value#kept")
+    assert expect_text(front, "quoted_comment", "x # y")
+    assert expect_text(front, "space_key", "trimmed")
+    let unicode_ws = "---\ntitle\u{00a0}: bad\nok: \u{00a0}value\u{00a0}\n---\n"
+    let front2 = Frontmatter.parse(unicode_ws)
+    assert front2.get("title\u{00a0}") is .None
+    assert expect_text(front2, "ok", "value")
+}
+
+test "flow list handles quoted commas, escapes and empty items" {
+    let source = "---\nlist: [\"a,b\", 'c', \"d\\\"e\", ,  spaced  ]\n---\n"
+    let front = Frontmatter.parse(source)
+    assert expect_list(front, "list", ["a,b", "c", "d\"e", "spaced"])
+    let single = "---\nlist: ['it''s']\n---\n"
+    let front2 = Frontmatter.parse(single)
+    // Flow items keep the raw quotes for parse_scalar; doubled single quotes
+    // are handled by unquote when the whole item is unquoted.
+    assert expect_list(front2, "list", ["it's"])
+}
+
+test "keys with internal whitespace or no colon are skipped" {
+    let source = "---\nfoo bar: v\nfoo:bar\n: value\nplain\n#comment: value\n---\n"
+    let front = Frontmatter.parse(source)
+    assert expect_text(front, "foo", "bar")
+    assert front.len() == 1
+}

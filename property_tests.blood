@@ -1,0 +1,106 @@
+//! Property tests for the frontmatter reader.
+
+namespace frontmatter
+
+priv fn property_invariants(source: str) -> bool {
+    let front = Frontmatter.parse(source)
+    if front.body_start() > source.len() { return false }
+    if front.is_empty() != (front.len() == 0) { return false }
+    let entries = front.entries()
+    if entries.len() != front.len() { return false }
+    let i: u64 = 0
+    while i < entries.len() {
+        let key = entries[i].0
+        if key.len() == 0 { return false }
+        // get(key) must be the first entry carrying that key.
+        let first_index: Option<u64> = .None
+        let j: u64 = 0
+        while j < entries.len() {
+            if entries[j].0 == key {
+                first_index = .Some(j)
+                break
+            }
+            j += 1
+        }
+        if first_index is .Some(first) {
+            let value = entries[first].1
+            if front.get(key) != .Some(value.clone()) { return false }
+            let kind = match value {
+                FrontmatterValue.Text(_) => 1u8,
+                FrontmatterValue.List(_) => 2u8,
+            }
+            if kind == 1u8 && !(front.text(key) is .Some(_)) { return false }
+            if kind == 2u8 && !(front.list(key) is .Some(_)) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+test "generated Markdown fragments preserve frontmatter invariants" {
+    verify.property(
+        name: "frontmatter_generated_fragments",
+        seed: 0x6672_6f6e_746d_0001u64,
+        trials: 200u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let pieces: [str; 30] = [
+            "---", "...", "\n", "\r\n", "key", ": ", ":", "foo: bar", "tags:", "\n  - one",
+            "  - two", "- x", "- ", "\"quoted\"", "'single'", "'it''s'", "\"a\\\"b\"", "[a, b]",
+            "[]", "[,]", "# comment", " # tail", "[foo:: x]", "foo:: y", " ", "\t",
+            "\u{feff}", "\u{00a0}", "body", "value",
+        ]
+        let count = t.pick(26u64)
+        let source = ""
+        for _i in 0..count {
+            let index = t.pick(pieces.len())
+            source.push(pieces[index].clone())
+        }
+        property_invariants(source)
+    }
+}
+
+test "arbitrary UTF-8 never traps and keeps offsets in bounds" {
+    verify.property(
+        name: "frontmatter_arbitrary_utf8",
+        seed: 0x6672_6f6e_746d_0002u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let text = t.utf8(128u64)
+        let front = Frontmatter.parse(text)
+        if front.body_start() > text.len() { return false }
+        property_invariants(text)
+    }
+}
+
+test "generated flat frontmatter round-trips scalar and list values" {
+    verify.property(
+        name: "frontmatter_round_trip",
+        seed: 0x6672_6f6e_746d_0003u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let values: [str; 6] = ["alpha", "beta gamma", "home/garden", "x-y", "value # kept?", "snow"]
+        let v = values[t.pick(values.len())].clone()
+        let use_bom = t.bool()
+        let end_marker = if t.bool() { "---" } else { "..." }
+        let quoted = if t.bool() { "\"${v}\"" } else { "'${v}'" }
+        let doc = ""
+        if use_bom { doc.push("\u{feff}") }
+        doc.push("---\n")
+        doc.push("title: $quoted\n")
+        doc.push("tags:\n  - one\n  - \"two words\"\n")
+        doc.push("$end_marker\n")
+        doc.push("body\n")
+        let front = Frontmatter.parse(doc)
+        if front.body_start() != doc.len() - 5u64 { return false }
+        if front.text("title") is .Some(got) && got != v { return false }
+        if front.list("tags") is .Some(items) {
+            if items.len() != 2 || items[0] != "one" || items[1] != "two words" { return false }
+        } else {
+            return false
+        }
+        property_invariants(doc)
+    }
+}
